@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily Docker image update check at 09:10
+
+[Timer]
+OnCalendar=09:10
+Persistent=true
+
+[Install]
+WantedBy=timers.target

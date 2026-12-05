@@ -1,0 +1,9 @@
+[Unit]
+Description=Check Docker Compose images for updates and notify via Telegram
+After=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=1800
+EnvironmentFile=%h/.config/update-bot.env
+ExecStart=%h/.local/bin/uv run %h/scripts/docker_checker.py

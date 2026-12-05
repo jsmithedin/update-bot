@@ -19,12 +19,15 @@ from pathlib import Path
 
 import requests
 
+import docker_updates as du
+
 TG_API = "https://api.telegram.org/bot{token}/{method}"
 MAX_MSG_LEN = 3500
 CALLBACK_DATA = "sysupdate:run"
 POLL_TIMEOUT = 30
 UPDATE_TIMEOUT = 3600
 PROGRESS_INTERVAL = 180
+DOCKER_TIMEOUT = 1800
 OFFSET_PATH = Path.home() / ".cache" / "update-bot-offset"
 LOCK_PATH = Path.home() / ".cache" / "update-bot.lock"
 CHECKUPDATES = "/usr/bin/checkupdates"
@@ -96,6 +99,14 @@ def edit_message(token: str, chat_id: str, message_id: int, text: str) -> None:
         message_id=message_id,
         text=text,
     )
+
+
+def answer_callback(token: str, query_id: str, **kwargs) -> None:
+    """Acknowledge a button press. Failure (e.g. stale query id) is not fatal."""
+    try:
+        tg_request(token, "answerCallbackQuery", callback_query_id=query_id, **kwargs)
+    except Exception as exc:
+        print(f"answerCallbackQuery failed: {exc}", file=sys.stderr)
 
 
 def truncate(text: str, limit: int = MAX_MSG_LEN) -> str:
@@ -288,18 +299,11 @@ def handle_callback(token: str, chat_id: str, query: dict) -> None:
     query_id = query["id"]
     lock = UpdateLock()
     if not lock.acquire():
-        tg_request(
-            token,
-            "answerCallbackQuery",
-            callback_query_id=query_id,
-            text="Update already in progress",
-            show_alert=True,
-        )
+        answer_callback(token, query_id, text="Update already in progress", show_alert=True)
         return
 
-    tg_request(token, "answerCallbackQuery", callback_query_id=query_id)
-
     try:
+        answer_callback(token, query_id)
         progress_message_id = send_message(token, chat_id, "Starting update...")
         timed_out = False
         output = ""
@@ -332,12 +336,147 @@ def handle_callback(token: str, chat_id: str, query: dict) -> None:
         lock.release()
 
 
+def run_logged(
+    cmd: list[str],
+    cwd: Path,
+    token: str,
+    chat_id: str,
+    message_id: int,
+    label: str,
+) -> tuple[int, str]:
+    """Run cmd, editing the progress message periodically. Output goes to a temp
+    file (not a pipe) so a chatty `docker compose pull` cannot fill a pipe and hang."""
+    import tempfile
+
+    start = last_edit = time.monotonic()
+    with tempfile.TemporaryFile("w+") as out:
+        proc = subprocess.Popen(
+            cmd, cwd=cwd, stdout=out, stderr=subprocess.STDOUT, text=True, env=cmd_env()
+        )
+        while proc.poll() is None:
+            now = time.monotonic()
+            if now - start > DOCKER_TIMEOUT:
+                proc.kill()
+                proc.wait()
+                out.seek(0)
+                return -1, out.read() + f"\n(timed out after {DOCKER_TIMEOUT}s)"
+            if now - last_edit >= PROGRESS_INTERVAL:
+                edit_message(
+                    token, chat_id, message_id,
+                    f"{label}… ({format_elapsed(now - start)} elapsed)",
+                )
+                last_edit = now
+            time.sleep(3)
+        out.seek(0)
+        return proc.returncode, out.read().strip()
+
+
+def apply_docker_offer(token: str, chat_id: str, offer: dict) -> str:
+    """Execute a pull or bump offer; return the result message."""
+    roots = du.parse_roots()
+    proj = du.find_project(offer["project"], roots)
+    if proj is None:
+        return f"{offer['project']}: project not found any more (containers removed?)"
+
+    services = offer["services"]
+    mid = send_message(token, chat_id, f"Updating {proj.name}…")
+    backup: tuple[Path, str] | None = None
+
+    if offer["kind"] == "bump":
+        try:
+            backup = du.bump_compose_file(proj.files, offer["from"], offer["to"])
+        except (PermissionError, RuntimeError) as exc:
+            return f"Bump {offer['from_tag']} → {offer['to_tag']} not applied.\n{exc}"
+        edit_message(
+            token, chat_id, mid,
+            f"Updating {proj.name}: {offer['from']} → {offer['to']}…",
+        )
+
+    code, output = run_logged(
+        [*proj.base_cmd(), "pull", "--quiet", *services], proj.workdir,
+        token, chat_id, mid, f"Pulling {proj.name}",
+    )
+    if code == 0:
+        code, output = run_logged(
+            [*proj.base_cmd(), "up", "-d"], proj.workdir,
+            token, chat_id, mid, f"Recreating {proj.name}",
+        )
+
+    if code != 0 and backup:
+        backup[0].write_text(backup[1])
+        header = f"{proj.name} update failed (exit {code}); compose file reverted."
+        return header + "\n\n" + truncate(output, MAX_MSG_LEN - len(header) - 2)
+    if code != 0:
+        header = f"{proj.name} update failed (exit {code})."
+        return header + "\n\n" + truncate(output, MAX_MSG_LEN - len(header) - 2)
+
+    problems = du.verify_project(proj)
+    reclaimed = du.prune_dangling()
+    what = (
+        f"{offer['from_tag']} → {offer['to_tag']}"
+        if backup
+        else ", ".join(services)
+    )
+    lines = [f"{proj.name}: updated ({what})."]
+    if problems:
+        lines.append("Problems after update:\n" + "\n".join(f"• {p}" for p in problems))
+        if backup:
+            lines.append(
+                f"The compose file keeps the new tag; revert with git checkout or edit {backup[0]}."
+            )
+    else:
+        lines.append("All containers running.")
+    if backup:
+        in_git = (
+            du.sh(
+                ["git", "-C", str(backup[0].parent), "rev-parse", "--is-inside-work-tree"]
+            ).returncode
+            == 0
+        )
+        lines.append(
+            f"Edited {backup[0]}"
+            + (" — uncommitted change, commit when happy." if in_git else ".")
+        )
+    lines.append(f"Pruned dangling images: reclaimed {reclaimed}.")
+    return "\n".join(lines)
+
+
+def handle_docker_callback(token: str, chat_id: str, query: dict) -> None:
+    query_id = query["id"]
+    oid = query["data"].split(":", 1)[1]
+    offer = du.load_offer(oid)
+    if offer is None:
+        answer_callback(
+            token, query_id,
+            text="Offer expired or already applied — wait for the next check",
+            show_alert=True,
+        )
+        return
+
+    lock = UpdateLock()
+    if not lock.acquire():
+        answer_callback(token, query_id, text="Another update is in progress", show_alert=True)
+        return
+
+    try:
+        answer_callback(token, query_id)
+        du.drop_offer(oid)  # one shot: a double tap cannot apply twice
+        try:
+            body = apply_docker_offer(token, chat_id, offer)
+        except Exception as exc:
+            body = f"{offer['project']}: update crashed: {exc}"
+        send_message(token, chat_id, truncate(body))
+    finally:
+        lock.release()
+
+
 def process_update(token: str, chat_id: str, update: dict) -> None:
     query = update.get("callback_query")
     if not query:
         return
 
-    if query.get("data") != CALLBACK_DATA:
+    data = query.get("data") or ""
+    if data != CALLBACK_DATA and not data.startswith("dk:"):
         return
 
     message = query.get("message") or {}
@@ -346,7 +485,10 @@ def process_update(token: str, chat_id: str, update: dict) -> None:
     if msg_chat_id != str(chat_id):
         return
 
-    handle_callback(token, chat_id, query)
+    if data.startswith("dk:"):
+        handle_docker_callback(token, chat_id, query)
+    else:
+        handle_callback(token, chat_id, query)
 
 
 def poll_loop(token: str, chat_id: str) -> None:

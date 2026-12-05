@@ -185,3 +185,16 @@ config/
 - Webhook mode (long polling is sufficient for an always-on box)
 - Retry/backoff tuning beyond `RestartSec=10` on the bot service
 - Full log streaming or document upload for large build output
+
+## Docker image updates
+
+`docker_checker.py` (timer, daily 09:10) finds Docker Compose projects from the labels on running containers, limited to `DOCKER_COMPOSE_ROOTS` (default `/etc/docker-compose`, `~/homelab`, `~/cloudflared`), and sends one Telegram message with a button per update. It replaces Diun.
+
+- **Floating tags** (`latest`, `develop`, ...): runs `docker compose pull` for those services and compares image IDs with what is running. Button: **Update <project>** (`pull` + `up -d`).
+- **Pinned tags** (`2026.12.0`, `v3.40`, `2.1.4-alpine`): asks the registry for a newer tag with the same prefix, suffix and number of version parts. Button: **Bump <image> → <tag>**, which edits the compose file, pulls, recreates, and **reverts the file if it fails**. Major version jumps are marked `[MAJOR]`. If the compose file is not writable by the bot's user the message says so and the button prints the `sudo sed` command instead.
+- After an update the bot waits for containers to be running/healthy, reports problems, and prunes dangling images.
+- Offers are stored in `~/.cache/update-bot-docker.json`; each button works once and expires at the next check.
+- Shares the update lock with the Arch update, so only one runs at a time.
+- Bumps leave an uncommitted change when the compose file is in a git repo.
+
+`uv run scripts/docker_checker.py --dry-run` prints the message without sending anything (it still pulls floating images).
