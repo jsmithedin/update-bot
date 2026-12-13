@@ -346,6 +346,20 @@ def load_offer(oid: str) -> dict | None:
         return None
 
 
+def load_offers() -> list[dict]:
+    try:
+        return list(json.loads(STATE_PATH.read_text()).values())
+    except (FileNotFoundError, ValueError):
+        return []
+
+
+def bulk_eligible(offer: dict) -> bool:
+    """Safe for "Update all": not a major bump, and the compose file can be edited here."""
+    if offer["kind"] != "bump":
+        return True
+    return not offer["major"] and bool(offer["file"]) and offer["writable"]
+
+
 def drop_offer(oid: str) -> None:
     try:
         data = json.loads(STATE_PATH.read_text())

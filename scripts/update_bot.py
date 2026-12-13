@@ -295,6 +295,39 @@ def run_system_update(
     return proc.returncode, output
 
 
+def do_system_update(token: str, chat_id: str) -> bool:
+    """Run the Arch update and report it. The caller holds the update lock. True on success."""
+    progress_message_id = send_message(token, chat_id, "Starting update...")
+    timed_out = False
+    output = ""
+    verification_failed = False
+
+    try:
+        exit_code, output = run_system_update(token, chat_id, progress_message_id)
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        exit_code = -1
+        output = (exc.output or "").strip() if isinstance(exc.output, str) else ""
+
+    try:
+        repo, aur = list_pending_updates()
+    except Exception as exc:
+        print(f"Post-update check failed: {exc}", file=sys.stderr)
+        repo, aur = "", ""
+        verification_failed = True
+
+    body = build_result_message(
+        exit_code,
+        output,
+        repo,
+        aur,
+        timed_out=timed_out,
+        verification_failed=verification_failed,
+    )
+    send_message(token, chat_id, body)
+    return exit_code == 0 and not timed_out
+
+
 def handle_callback(token: str, chat_id: str, query: dict) -> None:
     query_id = query["id"]
     lock = UpdateLock()
@@ -304,34 +337,7 @@ def handle_callback(token: str, chat_id: str, query: dict) -> None:
 
     try:
         answer_callback(token, query_id)
-        progress_message_id = send_message(token, chat_id, "Starting update...")
-        timed_out = False
-        output = ""
-        verification_failed = False
-
-        try:
-            exit_code, output = run_system_update(token, chat_id, progress_message_id)
-        except subprocess.TimeoutExpired as exc:
-            timed_out = True
-            exit_code = -1
-            output = (exc.output or "").strip() if isinstance(exc.output, str) else ""
-
-        try:
-            repo, aur = list_pending_updates()
-        except Exception as exc:
-            print(f"Post-update check failed: {exc}", file=sys.stderr)
-            repo, aur = "", ""
-            verification_failed = True
-
-        body = build_result_message(
-            exit_code,
-            output,
-            repo,
-            aur,
-            timed_out=timed_out,
-            verification_failed=verification_failed,
-        )
-        send_message(token, chat_id, body)
+        do_system_update(token, chat_id)
     finally:
         lock.release()
 
@@ -470,6 +476,117 @@ def handle_docker_callback(token: str, chat_id: str, query: dict) -> None:
         lock.release()
 
 
+def do_docker_batch(token: str, chat_id: str, todo: list[dict]) -> int:
+    """Apply offers one after another and send a summary. Caller holds the lock.
+    Returns the number that need attention."""
+    send_message(token, chat_id, f"Updating {len(todo)} Docker item(s), one at a time…")
+    summary: list[str] = []
+    for offer in todo:
+        du.drop_offer(offer["id"])  # one shot, as for a single button
+        try:
+            body = apply_docker_offer(token, chat_id, offer)
+        except Exception as exc:
+            body = f"{offer['project']}: update crashed: {exc}"
+        ok = "All containers running." in body
+        if not ok:
+            send_message(token, chat_id, truncate(body))  # full detail for anything not clean
+        summary.append(("✓ " if ok else "✗ ") + body.splitlines()[0])
+    failed = sum(1 for line in summary if line.startswith("✗"))
+    head = "All Docker updates applied." if not failed else f"{failed} of {len(summary)} need attention."
+    send_message(token, chat_id, truncate(head + "\n\n" + "\n".join(summary)))
+    return failed
+
+
+def handle_docker_all(token: str, chat_id: str, query: dict) -> None:
+    """One approval for every safe pending offer, applied one after another."""
+    query_id = query["id"]
+    todo = [o for o in du.load_offers() if du.bulk_eligible(o)]
+    if not todo:
+        answer_callback(
+            token, query_id,
+            text="Nothing left to update: offers expired or already applied",
+            show_alert=True,
+        )
+        return
+
+    lock = UpdateLock()
+    if not lock.acquire():
+        answer_callback(token, query_id, text="Another update is in progress", show_alert=True)
+        return
+
+    try:
+        answer_callback(token, query_id)
+        do_docker_batch(token, chat_id, todo)
+    finally:
+        lock.release()
+
+
+PRINTER_STATUS_URL = os.environ.get("PRINTER_STATUS_URL", "http://localhost:8088/api/status")
+PRINTER_IDLE = 1  # elegoo-web machine_status.status: 1 = Idle
+
+
+def printer_state() -> tuple[str, str]:
+    """-> (verdict, detail). verdict is "idle", "busy" or "unknown" (not configured/unreachable)."""
+    if not PRINTER_STATUS_URL:
+        return "unknown", "printer check disabled"
+    try:
+        resp = requests.get(PRINTER_STATUS_URL, timeout=5)
+        resp.raise_for_status()
+        status = resp.json()["status"]["machine_status"]["status"]
+    except Exception as exc:
+        return "unknown", f"could not check the printer ({type(exc).__name__})"
+    if status == PRINTER_IDLE:
+        return "idle", "printer idle"
+    return "busy", f"printer status code {status}"
+
+
+def reboot_needed() -> bool:
+    """True when the running kernel's modules were replaced by the update."""
+    return not Path("/usr/lib/modules", os.uname().release).is_dir()
+
+
+def handle_everything(token: str, chat_id: str, query: dict) -> None:
+    """System update first, then every safe Docker update. Refuses while the printer is busy."""
+    query_id = query["id"]
+    verdict, detail = printer_state()
+    if verdict == "busy":
+        answer_callback(
+            token, query_id,
+            text=f"Not now: the printer is busy ({detail}). Try again when it is idle.",
+            show_alert=True,
+        )
+        return
+
+    lock = UpdateLock()
+    if not lock.acquire():
+        answer_callback(token, query_id, text="Another update is in progress", show_alert=True)
+        return
+
+    try:
+        answer_callback(token, query_id)
+        note = " (printer check failed, carrying on)" if verdict == "unknown" else ""
+        send_message(token, chat_id, f"Updating everything: system packages first, then Docker.{note}")
+        if not do_system_update(token, chat_id):
+            send_message(
+                token, chat_id,
+                "System update did not finish cleanly, so the Docker updates were not started.",
+            )
+            return
+        todo = [o for o in du.load_offers() if du.bulk_eligible(o)]
+        failed = do_docker_batch(token, chat_id, todo) if todo else 0
+        if not todo:
+            send_message(token, chat_id, "No Docker updates were pending.")
+        if reboot_needed():
+            send_message(
+                token, chat_id,
+                "Reboot needed: the running kernel was replaced. Do it when the printer is idle.",
+            )
+        elif failed:
+            send_message(token, chat_id, "Done, but some Docker updates need attention (see above).")
+    finally:
+        lock.release()
+
+
 def process_update(token: str, chat_id: str, update: dict) -> None:
     query = update.get("callback_query")
     if not query:
@@ -485,7 +602,11 @@ def process_update(token: str, chat_id: str, update: dict) -> None:
     if msg_chat_id != str(chat_id):
         return
 
-    if data.startswith("dk:"):
+    if data == "dk:every":
+        handle_everything(token, chat_id, query)
+    elif data == "dk:all":
+        handle_docker_all(token, chat_id, query)
+    elif data.startswith("dk:"):
         handle_docker_callback(token, chat_id, query)
     else:
         handle_callback(token, chat_id, query)

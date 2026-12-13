@@ -13,12 +13,15 @@ import sys
 import requests
 
 import docker_updates as du
+import update_checker as uc
 
 TG_API = "https://api.telegram.org/bot{token}/{method}"
 MAX_MSG_LEN = 3500
 
 
-def build_message(offers: list[dict], warnings: list[str]) -> tuple[str, list[list[dict]]]:
+def build_message(
+    offers: list[dict], warnings: list[str], system_pending: int = 0
+) -> tuple[str, list[list[dict]]]:
     pulls = [o for o in offers if o["kind"] == "pull"]
     bumps = [o for o in offers if o["kind"] == "bump"]
     lines = ["Docker updates available"]
@@ -48,6 +51,23 @@ def build_message(offers: list[dict], warnings: list[str]) -> tuple[str, list[li
             )
     if warnings:
         lines += ["", "Warnings:"] + [f"• {w}" for w in warnings[:5]]
+
+    ready = [o for o in offers if du.bulk_eligible(o)]
+    if len(ready) > 1:
+        keyboard.insert(0, [{"text": f"Update all ({len(ready)})", "callback_data": "dk:all"}])
+        if len(ready) < len(offers):
+            lines += ["", "Update all skips [MAJOR] bumps and anything needing a manual edit."]
+
+    if system_pending and ready:
+        keyboard.insert(
+            0,
+            [{"text": f"Update everything (system + {len(ready)})", "callback_data": "dk:every"}],
+        )
+        lines += [
+            "",
+            f"Update everything: {system_pending} system package(s) first, then the {len(ready)} "
+            "safe Docker update(s). Refused while the printer is busy; a reboot may be needed after.",
+        ]
 
     text = "\n".join(lines)
     if len(text) > MAX_MSG_LEN:
@@ -86,7 +106,13 @@ def main() -> int:
         print("No Docker updates.", file=sys.stderr)
         return 0
 
-    text, keyboard = build_message(offers, warnings)
+    system_pending = 0
+    try:
+        pending = [uc.run_checkupdates(), uc.run_cmd(["paru", "-Qua"])]
+        system_pending = sum(len(p.splitlines()) for p in pending if p)
+    except Exception as exc:  # no button, but the Docker offers still go out
+        print(f"warning: system update check failed: {exc}", file=sys.stderr)
+    text, keyboard = build_message(offers, warnings, system_pending)
     if dry:
         print(text)
         return 0
